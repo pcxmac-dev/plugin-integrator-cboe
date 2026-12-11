@@ -2,6 +2,7 @@
 loading it from this package with its own version and the facts it had as a built-in."""
 from __future__ import annotations
 
+import math
 from datetime import date, datetime
 from importlib.metadata import version
 
@@ -92,6 +93,77 @@ def test_a_vx_contract_is_read_from_its_settlement_days_file():
                                        "type": "volatility", "figi": None, "kind": "future"}]
     assert src.instrument("VXX6").primary_exchange.mic == "XCBF" and [e.acronym for e in src.exchanges()] == ["CFE"]
     assert read_contract("Trade Date,Futures,Open,High,Low,Close,Settle\nbad,,,,,,\n2026-01-02,X,0,0,0,0,0\n") == []
+
+
+def test_read_contract_skips_non_finite_rows():
+    text = (
+        "Trade Date,Futures,Open,High,Low,Close,Settle,Change,Total Volume,EFP,Open Interest\n"
+        "2026-10-01,X (Nov 2026),0,0,0,0,21.5,0,0,0,0\n"
+        "2026-10-02,X (Nov 2026),20.0,21.0,19.5,nan,20.5,0,1000,0,5000\n"
+        "2026-10-05,X (Nov 2026),inf,21.0,19.5,20.5,20.5,0,1000,0,5000\n"
+        "2026-10-06,X (Nov 2026),20.0,Infinity,19.5,20.5,20.5,0,1000,0,5000\n"
+        "2026-10-07,X (Nov 2026),20.0,21.0,-inf,20.5,20.5,0,1000,0,5000\n"
+        "2026-10-08,X (Nov 2026),0,0,0,0,inf,0,0,0,0\n"
+        "2026-10-09,X (Nov 2026),20.0,21.0,19.5,20.5,20.5,0,nan,0,5000\n"
+        "2026-10-12,X (Nov 2026),20.0,21.0,19.5,20.5,20.5,0,inf,0,5000\n"
+        "2026-10-13,X (Nov 2026),20.0,21.0,19.5,20.5,nan,0,1000,0,5000\n"
+        "2026-10-14,X (Nov 2026),19.0,20.5,18.5,20.0,20.1,0.5,12345,0,5000\n"
+    )
+    bars = read_contract(text)
+    assert [b["t"] for b in bars] == [
+        ms(datetime(2026, 10, 1, tzinfo=ET)),
+        ms(datetime(2026, 10, 14, tzinfo=ET)),
+    ]
+    assert [(b["o"], b["h"], b["l"], b["c"], b["v"]) for b in bars] == [
+        (21.5, 21.5, 21.5, 21.5, 0.0),
+        (19.0, 20.5, 18.5, 20.0, 12345.0),
+    ]
+    assert all(math.isfinite(b[k]) for b in bars for k in ("o", "h", "l", "c", "v"))
+    assert read_contract(
+        "Trade Date,Futures,Open,High,Low,Close,Settle,Total Volume\n"
+        "2026-10-02,X,nan,21.0,19.5,20.5,20.5,100\n"
+        "2026-10-05,X,0,0,0,0,inf,0\n"
+    ) == []
+    src, _ = _futures(FakeResponse(200, text))
+    fetched = next(src.bar_pages("VXX6", date(2026, 10, 1), date(2026, 10, 31), "day", asset="future"))
+    assert fetched == bars
+
+
+def test_cboe_index_history_skips_non_finite_rows_and_errors_when_none_valid():
+    ohlc = (
+        "DATE,OPEN,HIGH,LOW,CLOSE\n"
+        "01/02/2026,17.0,18.0,16.5,17.5\n"
+        "01/05/2026,nan,18.0,16.5,17.5\n"
+        "01/06/2026,17.0,inf,16.5,17.5\n"
+        "01/07/2026,17.0,18.0,-inf,17.5\n"
+        "01/08/2026,17.0,18.0,16.5,NaN\n"
+        "01/09/2026,,,,inf\n"
+        "01/12/2026,,,,18.25\n"
+    )
+    src, _ = _cboe(ohlc)
+    bars = next(src.bar_pages("I:VIX", date(2026, 1, 1), date(2026, 1, 31), "day"))
+    assert [b["t"] for b in bars] == [
+        ms(datetime(2026, 1, 2, tzinfo=ET)),
+        ms(datetime(2026, 1, 12, tzinfo=ET)),
+    ]
+    assert [(b["o"], b["h"], b["l"], b["c"]) for b in bars] == [
+        (17.0, 18.0, 16.5, 17.5),
+        (18.25, 18.25, 18.25, 18.25),
+    ]
+    assert all(math.isfinite(b[k]) for b in bars for k in ("o", "h", "l", "c"))
+
+    close_only = "DATE,VVIX\n01/02/2026,nan\n01/05/2026,-inf\n01/06/2026,91.25\n"
+    src, _ = _cboe(close_only)
+    vvix = next(src.bar_pages("I:VVIX", date(2026, 1, 1), date(2026, 1, 31), "day"))
+    assert [(b["o"], b["h"], b["l"], b["c"]) for b in vvix] == [(91.25,) * 4]
+    assert all(math.isfinite(b[k]) for b in vvix for k in ("o", "h", "l", "c"))
+
+    all_bad_ohlc = "DATE,OPEN,HIGH,LOW,CLOSE\n01/02/2026,17.0,inf,16.5,17.5\n01/05/2026,17.0,18.0,16.5,nan\n"
+    with pytest.raises(SourceError, match="no daily rows"):
+        next(_cboe(all_bad_ohlc)[0].bar_pages("I:VIX", date(2026, 1, 1), date(2026, 1, 31), "day"))
+    all_bad_close = "DATE,VVIX\n01/02/2026,nan\n01/05/2026,Infinity\n"
+    with pytest.raises(SourceError, match="no daily rows"):
+        next(_cboe(all_bad_close)[0].bar_pages("I:VVIX", date(2026, 1, 1), date(2026, 1, 31), "day"))
 
 
 def test_vx_settlement_dates_follow_cboes_rule():

@@ -30,6 +30,7 @@ from liminal_libs.futures import contract_month
 from liminal_libs.models import Exchange, Instrument, country
 from liminal_libs.sessions import MarketCalendar
 from liminal_libs.sources.archive import ET, Archive, PublicFeedPlugin, bounds, ms
+from liminal_libs.sources.dataset import num
 from liminal_libs.sources.http import PublicClient
 from liminal_libs.sources.registry import public_client
 
@@ -90,10 +91,12 @@ def read_contract(text: str) -> list[dict]:
         row = {(k or "").strip("\ufeff \t"): (v or "").strip() for k, v in row.items() if isinstance(v, str)}
         try:
             d = date.fromisoformat(row["Trade Date"][:10])
-            settle = float(row.get("Settle") or 0)
-            o, h, l, c = (float(row.get(k) or 0) for k in ("Open", "High", "Low", "Close"))
-            v = float(row.get("Total Volume") or 0)
         except (KeyError, ValueError):
+            continue
+        settle = num(row.get("Settle") or 0)
+        o, h, l, c = (num(row.get(k) or 0) for k in ("Open", "High", "Low", "Close"))
+        v = num(row.get("Total Volume") or 0)
+        if None in (settle, o, h, l, c, v):
             continue
         if c <= 0:
             if settle <= 0:
@@ -140,12 +143,17 @@ class CboeSource(Archive):
                 row = {(k or "").strip("﻿ \t").upper(): v.strip() for k, v in row.items() if isinstance(v, str)}
                 try:
                     d = datetime.strptime(row["DATE"], "%m/%d/%Y")
-                    if all(row.get(k) for k in ("OPEN", "HIGH", "LOW")):
-                        o, h, l, c = (float(row[k]) for k in ("OPEN", "HIGH", "LOW", "CLOSE"))
-                    else:  # a close-only file (or a day it gives the close of only)
-                        o = h = l = c = float(row.get("CLOSE") or row[code])
                 except (KeyError, ValueError):
                     continue
+                if all(row.get(k) for k in ("OPEN", "HIGH", "LOW")):
+                    o, h, l, c = (num(row.get(k)) for k in ("OPEN", "HIGH", "LOW", "CLOSE"))
+                    if None in (o, h, l, c):
+                        continue
+                else:  # a close-only file (or a day it gives the close of only)
+                    close = num(row.get("CLOSE") or row.get(code))
+                    if close is None:
+                        continue
+                    o = h = l = c = close
                 # day bars are stamped at midnight US/Eastern of the session date, like the other feeds'
                 bars.append({"t": ms(datetime(d.year, d.month, d.day, tzinfo=ET)), "o": o, "h": h, "l": l, "c": c,
                              "v": None, "vw": None, "n": None})
